@@ -11,10 +11,13 @@ Built to run on a Raspberry Pi in the same network as the miners.
 
 - Any number of miners, each with its own name, host and threshold
 - Reads stats through [`avalon-nano-cli`](https://github.com/homemining/avalon-nano-cli)
-  and prefers the stable average (`GHSavg`) over the instantaneous value; handles both JSON
-  and the raw `Key[value]` text format
+  and judges the **current speed** (`GHSspd`); handles both JSON and the raw `Key[value]`
+  text format. (`GHSavg` is the average since the miner booted – after months of uptime a
+  drop would hardly move it.)
+- Reboots only after `LOW_HASHRATE_CYCLES` checks in a row below the threshold, so a single
+  outlier doesn't trigger a reboot
 - Detects a **hung miner** that still answers but reports no hashboard data
-  (`MM Count = 0`) and reboots it after `NO_HASHBOARD_CYCLES` checks
+  (`MM Count = 0`) and treats it as 0 GH/s
 - Per-miner **reboot cooldown** and **post-reboot grace period** (also based on the miner's
   own uptime, so manual reboots and power outages are covered)
 - A reboot only counts as done when the miner acknowledges it (`avalon-nano-cli` exits with 0
@@ -47,7 +50,7 @@ python3 miner_watchdog.py    # test run, Ctrl+C to stop
 Without systemd, either `pip install python-dotenv` (the script then reads `.env` next to it)
 or export the variables yourself.
 
-**Choosing thresholds:** watch `GHSavg` for a while in normal operation and set the threshold
+**Choosing thresholds:** watch `GHSspd` for a while in normal operation and set the threshold
 about 25–30 % below it (e.g. ~4900 GH/s normal → 3500).
 
 ## systemd
@@ -95,7 +98,7 @@ Environment variables (see `.env.example`):
 | `CHECK_INTERVAL_SEC` | `300` | seconds between checks |
 | `REBOOT_COOLDOWN_MIN` | `20` | no second reboot of the same miner within this time |
 | `POST_REBOOT_GRACE_MIN` | `5` | ignore low hashrate right after a reboot (also while the miner's uptime is shorter) |
-| `NO_HASHBOARD_CYCLES` | `2` | reboot after this many checks in a row without hashboard data (`MM Count = 0`) |
+| `LOW_HASHRATE_CYCLES` | `2` | reboot after this many checks in a row below the threshold or without hashboard data (`MM Count = 0`); old name `NO_HASHBOARD_CYCLES` still works |
 | `CLI_TIMEOUT_SEC` | `20` | timeout per CLI call |
 | `MAX_CONSECUTIVE_FAILURES` | `6` | extra error log after this many failed queries in a row |
 | `LOG_FILE` | `miner_watchdog.log` next to the script | empty = stdout only |

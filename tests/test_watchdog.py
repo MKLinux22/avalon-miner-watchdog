@@ -23,9 +23,10 @@ def test_miners_from_env():
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ('{"STATS":[{"MM ID0":{"GHSavg":"4929.1","GHSspd":"5000"}}]}', 4929.1),
+    ('{"STATS":[{"MM ID0":{"GHSavg":"4929.1","GHSspd":"5000"}}]}', 5000.0),  # current speed first
+    ('{"STATS":[{"MM ID0":{"GHSavg":"4929.1"}}]}', 4929.1),               # fallback: average
     ('{"hashrate": 3200}', 3200.0),
-    ("Ver[Nano3s] GHSspd[4800.00] GHSavg[4911.52] Freq[500]", 4911.52),
+    ("Ver[Nano3s] GHSspd[4800.00] GHSavg[4911.52] Freq[500]", 4800.0),
     ("GHSmm=1234.5", 1234.5),
     ("no numbers here", None),
 ])
@@ -44,12 +45,14 @@ def cli(monkeypatch):
 
 def test_reboot_below_threshold_then_cooldown(cli):
     m, st, t0 = wd.CFG.miners[0], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
-    wd.check_miner(m, st, t0)
+    wd.check_miner(m, st, t0)                            # 1st check below: only a warning
+    assert cli["reboot"] == []
+    wd.check_miner(m, st, t0 + timedelta(minutes=5))     # confirmed -> reboot
     assert cli["reboot"] == ["miner-a.invalid"] and len(cli["msgs"]) == 1
-    wd.check_miner(m, st, t0 + timedelta(minutes=3))    # grace period
-    wd.check_miner(m, st, t0 + timedelta(minutes=10))   # cooldown
+    wd.check_miner(m, st, t0 + timedelta(minutes=8))     # grace period
+    wd.check_miner(m, st, t0 + timedelta(minutes=15))    # cooldown
     assert len(cli["reboot"]) == 1
-    wd.check_miner(m, st, t0 + timedelta(minutes=21))   # cooldown over
+    wd.check_miner(m, st, t0 + timedelta(minutes=26))    # cooldown over, still low
     assert len(cli["reboot"]) == 2
 
 
@@ -113,6 +116,7 @@ def test_hung_miner_is_rebooted_after_n_checks(cli):
     assert cli["reboot"] == []                           # first check: wait
     wd.check_miner(m, st, t0 + timedelta(minutes=5))
     assert cli["reboot"] == ["miner-b.invalid"] and "MM Count = 0" in cli["msgs"][-1]
+    assert "2 checks in a row" in cli["msgs"][-1]
     wd.check_miner(m, st, t0 + timedelta(minutes=10))    # grace/cooldown
     assert len(cli["reboot"]) == 1
 
@@ -154,4 +158,25 @@ def test_failed_reboot_respects_cooldown(monkeypatch, cli):
     m, st, t0 = wd.CFG.miners[0], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
     wd.check_miner(m, st, t0)
     wd.check_miner(m, st, t0 + timedelta(minutes=5))
+    wd.check_miner(m, st, t0 + timedelta(minutes=10))
     assert len(cli["msgs"]) == 1 and cli["msgs"][0].startswith("🔴")
+
+
+def test_current_speed_beats_stale_average(cli):
+    # months of uptime: GHSavg still high, but the miner currently only does 900 GH/s
+    cli["stats"] = STATS_OK.replace("GHSspd[3192.52]", "GHSspd[900.00]")
+    m, st, t0 = wd.CFG.miners[1], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
+    assert wd.parse_hashrate_ghs(cli["stats"]) == 900.0
+    wd.check_miner(m, st, t0)
+    wd.check_miner(m, st, t0 + timedelta(minutes=5))
+    assert cli["reboot"] == ["miner-b.invalid"] and "900 GH/s" in cli["msgs"][-1]
+
+
+def test_single_outliers_never_reboot(cli):
+    low = STATS_OK.replace("GHSspd[3192.52]", "GHSspd[900.00]")
+    m, st, t0 = wd.CFG.miners[1], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
+    for k, stats in enumerate([low, STATS_OK, low, STATS_OK, low]):
+        cli["stats"] = stats
+        wd.check_miner(m, st, t0 + timedelta(minutes=5 * k))
+    assert cli["reboot"] == []
+

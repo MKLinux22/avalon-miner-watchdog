@@ -108,8 +108,10 @@ class Config:
     post_reboot_grace_min: int = _get_env_int("POST_REBOOT_GRACE_MIN", 5)
     cli_timeout_sec: int = _get_env_int("CLI_TIMEOUT_SEC", 20)
     max_consecutive_failures: int = _get_env_int("MAX_CONSECUTIVE_FAILURES", 6)
-    # checks in a row without hashboard data (MM Count = 0) before rebooting
-    no_hashboard_cycles: int = _get_env_int("NO_HASHBOARD_CYCLES", 2)
+    # checks in a row below threshold / without hashboard data before rebooting
+    # (NO_HASHBOARD_CYCLES is the old name and still accepted)
+    low_cycles: int = _get_env_int(
+        "LOW_HASHRATE_CYCLES", _get_env_int("NO_HASHBOARD_CYCLES", 2))
     # empty LOG_FILE = log to stdout only (journald)
     log_file: str = os.getenv("LOG_FILE", str(BASE_DIR / "miner_watchdog.log"))
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
@@ -241,9 +243,11 @@ def reboot_miner(host: str) -> None:
 # Hashrate parsing
 # ---------------------------------------------------------------------------
 
-# Preferred key order: averages are more stable than instantaneous values
-# (GHSspd), so average fields are searched first.
-_PREFERRED_KEYS = ["GHSavg", "GHSmm", "MGHS", "GHSspd", "hashrate", "ghs"]
+# Preferred key order: the current speed (GHSspd) first. GHSavg/MGHS are the
+# average SINCE THE MINER BOOTED - after ~100 days of uptime a drop to 0 would take
+# months to fall below the threshold. Single outliers of GHSspd are filtered by
+# LOW_HASHRATE_CYCLES (confirmation over several checks).
+_PREFERRED_KEYS = ["GHSspd", "GHSavg", "GHSmm", "MGHS", "hashrate", "ghs"]
 
 
 def _search_json_for_hashrate(obj: Any) -> Optional[float]:
@@ -327,7 +331,7 @@ def parse_uptime_sec(raw_output: str) -> Optional[int]:
 class MinerState:
     last_reboot_at: Optional[datetime] = None
     consecutive_failures: int = 0
-    no_hashboard_count: int = 0
+    low_count: int = 0  # checks in a row below threshold / without hashboard data
 
 
 def validate_config() -> None:
@@ -371,7 +375,7 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
 
     uptime = parse_uptime_sec(raw)
     if uptime is not None and uptime < CFG.post_reboot_grace_min * 60:
-        state.no_hashboard_count = 0
+        state.low_count = 0
         logger.info(
             "[%s] miner has only been up for %s s (< %s min grace period) - "
             "not judging the hashrate yet.", miner.name, uptime, CFG.post_reboot_grace_min,
@@ -382,35 +386,34 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
 
     if hashrate is None:
         if not has_no_hashboard_data(raw):
-            state.no_hashboard_count = 0
+            state.low_count = 0
             logger.warning(
                 "[%s] could not parse the hashrate from the output. "
                 "Raw output (for analysis): %s",
                 miner.name, raw[:500],
             )
             return
-        state.no_hashboard_count += 1
-        logger.warning(
-            "[%s] no hashboard data (MM Count = 0, check %s in a row, reboot at %s) - "
-            "miner is probably hung.",
-            miner.name, state.no_hashboard_count, CFG.no_hashboard_cycles,
-        )
-        if state.no_hashboard_count < CFG.no_hashboard_cycles:
-            return
         hashrate = 0.0
-        reason = (
-            f"No hashboard data (MM Count = 0) for "
-            f"{state.no_hashboard_count} checks - miner is hung."
-        )
+        problem = "No hashboard data (MM Count = 0) - miner is hung"
+        logger.warning("[%s] %s.", miner.name, problem)
     else:
-        state.no_hashboard_count = 0
-        reason = f"Hashrate {hashrate:.0f} GH/s below threshold {miner.threshold_ghs:.0f} GH/s."
+        problem = f"Hashrate {hashrate:.0f} GH/s below threshold {miner.threshold_ghs:.0f} GH/s"
         logger.info(
             "[%s] current hashrate: %.2f GH/s (threshold: %.2f GH/s)",
             miner.name, hashrate, miner.threshold_ghs,
         )
 
     if hashrate >= miner.threshold_ghs:
+        state.low_count = 0
+        return
+
+    state.low_count += 1
+    reason = f"{problem} ({state.low_count} checks in a row)."
+    if state.low_count < CFG.low_cycles:
+        logger.warning(
+            "[%s] check %s in a row below threshold - reboot only at %s.",
+            miner.name, state.low_count, CFG.low_cycles,
+        )
         return
 
     if in_grace_period:
@@ -439,6 +442,7 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
     try:
         reboot_miner(miner.host)
         state.last_reboot_at = cycle_start
+        state.low_count = 0
         logger.info("[%s] reboot command sent successfully.", miner.name)
         send_telegram_message(
             f"⚠️ Miner watchdog: {miner.name} ({miner.host})\n"
@@ -461,7 +465,7 @@ def main() -> None:
         "Miner watchdog started | %s miner(s) configured | interval=%ss | "
         "reboot cooldown=%smin | reboot without hashboard data after %s checks",
         len(CFG.miners), CFG.check_interval_sec, CFG.reboot_cooldown_min,
-        CFG.no_hashboard_cycles,
+        CFG.low_cycles,
     )
     for m in CFG.miners:
         logger.info("  -> %s (%s), threshold=%.1f GH/s", m.name, m.host, m.threshold_ghs)
