@@ -1,0 +1,16 @@
+[Unit]
+Description=Avalon Nano miner hashrate watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=miner
+WorkingDirectory=/opt/avalon-miner-watchdog
+EnvironmentFile=/opt/avalon-miner-watchdog/.env
+ExecStart=/usr/bin/python3 /opt/avalon-miner-watchdog/miner_watchdog.py
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
