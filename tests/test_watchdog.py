@@ -77,3 +77,81 @@ def test_run_cli_missing_binary():
             wd.run_cli("stats", "x")
     finally:
         object.__setattr__(wd.CFG, "cli_path", old)
+
+
+# Real `avalon-nano-cli stats` output (shortened) of a Nano 3: normal, hung, just booted
+STATS_OK = """Statistics information:
+  ID = AVANANO0
+  Elapsed = 86861
+  MM ID0 = HashStatus[1] Ver[nano3-24071801] Elapsed[86869] GHSspd[3192.52] GHSmm[3289.48] GHSavg[3130.74] MGHS[3130.74]
+  MM Count = 1
+  Nonce Mask = 1
+"""
+STATS_HUNG = """Statistics information:
+  ID = AVANANO0
+  Elapsed = 2147661
+  Calls = 0
+  Wait = 0.000000
+  Max = 0.000000
+  Min = 99999999.000000
+  MM Count = 0
+  Nonce Mask = 1
+"""
+STATS_BOOTING = STATS_OK.replace("Elapsed = 86861", "Elapsed = 23").replace("GHSavg[3130.74]", "GHSavg[0.00]")
+
+
+def test_hung_miner_detection():
+    assert wd.parse_hashrate_ghs(STATS_HUNG) is None and wd.has_no_hashboard_data(STATS_HUNG)
+    assert not wd.has_no_hashboard_data(STATS_OK)
+    assert wd.parse_uptime_sec(STATS_OK) == 86861 and wd.parse_uptime_sec("GHSavg[1]") is None
+
+
+def test_hung_miner_is_rebooted_after_n_checks(cli):
+    m, st, t0 = wd.CFG.miners[1], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
+    cli["stats"] = STATS_HUNG
+    wd.check_miner(m, st, t0)
+    assert cli["reboot"] == []                           # first check: wait
+    wd.check_miner(m, st, t0 + timedelta(minutes=5))
+    assert cli["reboot"] == ["miner-b.invalid"] and "MM Count = 0" in cli["msgs"][-1]
+    wd.check_miner(m, st, t0 + timedelta(minutes=10))    # grace/cooldown
+    assert len(cli["reboot"]) == 1
+
+
+def test_hung_counter_resets_on_valid_hashrate(cli):
+    m, st, t0 = wd.CFG.miners[1], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
+    for k, stats in enumerate([STATS_HUNG, STATS_OK, STATS_HUNG]):
+        cli["stats"] = stats
+        wd.check_miner(m, st, t0 + timedelta(minutes=5 * k))
+    assert cli["reboot"] == []
+
+
+def test_unknown_output_never_reboots(cli):
+    cli["stats"] = "something unexpected"
+    st = wd.MinerState()
+    for k in range(5):
+        wd.check_miner(wd.CFG.miners[1], st, datetime(2026, 1, 1, 12, 0) + timedelta(minutes=5 * k))
+    assert cli["reboot"] == []
+
+
+def test_short_uptime_is_grace_period(cli):
+    cli["stats"] = STATS_BOOTING                         # e.g. after a manual reboot
+    wd.check_miner(wd.CFG.miners[1], wd.MinerState(), datetime.now())
+    assert cli["reboot"] == []
+
+
+def test_reboot_needs_acknowledgement(monkeypatch):
+    monkeypatch.setattr(wd, "run_cli", lambda *a, **k: "Miner rebooting, please wait...")
+    wd.reboot_miner("x")
+    monkeypatch.setattr(wd, "run_cli", lambda *a, **k: "dial tcp x:4028: connect: connection refused")
+    with pytest.raises(wd.CliError, match="acknowledge"):
+        wd.reboot_miner("x")
+
+
+def test_failed_reboot_respects_cooldown(monkeypatch, cli):
+    def fail(host):
+        raise wd.CliError("no ack")
+    monkeypatch.setattr(wd, "reboot_miner", fail)
+    m, st, t0 = wd.CFG.miners[0], wd.MinerState(), datetime(2026, 1, 1, 12, 0)
+    wd.check_miner(m, st, t0)
+    wd.check_miner(m, st, t0 + timedelta(minutes=5))
+    assert len(cli["msgs"]) == 1 and cli["msgs"][0].startswith("🔴")

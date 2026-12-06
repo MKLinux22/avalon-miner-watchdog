@@ -108,6 +108,8 @@ class Config:
     post_reboot_grace_min: int = _get_env_int("POST_REBOOT_GRACE_MIN", 5)
     cli_timeout_sec: int = _get_env_int("CLI_TIMEOUT_SEC", 20)
     max_consecutive_failures: int = _get_env_int("MAX_CONSECUTIVE_FAILURES", 6)
+    # checks in a row without hashboard data (MM Count = 0) before rebooting
+    no_hashboard_cycles: int = _get_env_int("NO_HASHBOARD_CYCLES", 2)
     # empty LOG_FILE = log to stdout only (journald)
     log_file: str = os.getenv("LOG_FILE", str(BASE_DIR / "miner_watchdog.log"))
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
@@ -228,7 +230,11 @@ def get_stats_raw(host: str) -> str:
 
 
 def reboot_miner(host: str) -> None:
-    run_cli("reboot", host, timeout=CFG.cli_timeout_sec)
+    # avalon-nano-cli exits with 0 even when the reboot fails (it only prints the
+    # error). Treat it as success only if the miner acknowledged the command.
+    out = run_cli("reboot", host, timeout=CFG.cli_timeout_sec)
+    if "rebooting" not in out.lower():
+        raise CliError(f"miner did not acknowledge the reboot (output: {out[:200]!r})")
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +300,25 @@ def parse_hashrate_ghs(raw_output: str) -> Optional[float]:
     return _search_text_for_hashrate(raw_output)
 
 
+_MM_COUNT_RE = re.compile(r"MM\s+Count\s*=\s*(\d+)", re.IGNORECASE)
+_ELAPSED_RE = re.compile(r"^\s*Elapsed\s*=\s*(\d+)", re.IGNORECASE | re.MULTILINE)
+
+
+def has_no_hashboard_data(raw_output: str) -> bool:
+    """A hung Nano still answers 'stats', but without the 'MM ID0 = ...' line
+    (which holds the hashrate) and with 'MM Count = 0'. That is the failure
+    itself, not a parse problem -> counts as 0 GH/s."""
+    match = _MM_COUNT_RE.search(raw_output)
+    return match is not None and int(match.group(1)) == 0
+
+
+def parse_uptime_sec(raw_output: str) -> Optional[int]:
+    """Miner uptime in seconds ('Elapsed = N' at the top level). Lets the grace
+    period also cover manual reboots and power outages, not only our own reboots."""
+    match = _ELAPSED_RE.search(raw_output)
+    return int(match.group(1)) if match else None
+
+
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
@@ -302,6 +327,7 @@ def parse_hashrate_ghs(raw_output: str) -> Optional[float]:
 class MinerState:
     last_reboot_at: Optional[datetime] = None
     consecutive_failures: int = 0
+    no_hashboard_count: int = 0
 
 
 def validate_config() -> None:
@@ -343,20 +369,46 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
             )
         return
 
-    hashrate = parse_hashrate_ghs(raw)
-
-    if hashrate is None:
-        logger.warning(
-            "[%s] could not parse the hashrate from the output. "
-            "Raw output (for analysis): %s",
-            miner.name, raw[:500],
+    uptime = parse_uptime_sec(raw)
+    if uptime is not None and uptime < CFG.post_reboot_grace_min * 60:
+        state.no_hashboard_count = 0
+        logger.info(
+            "[%s] miner has only been up for %s s (< %s min grace period) - "
+            "not judging the hashrate yet.", miner.name, uptime, CFG.post_reboot_grace_min,
         )
         return
 
-    logger.info(
-        "[%s] current hashrate: %.2f GH/s (threshold: %.2f GH/s)",
-        miner.name, hashrate, miner.threshold_ghs,
-    )
+    hashrate = parse_hashrate_ghs(raw)
+
+    if hashrate is None:
+        if not has_no_hashboard_data(raw):
+            state.no_hashboard_count = 0
+            logger.warning(
+                "[%s] could not parse the hashrate from the output. "
+                "Raw output (for analysis): %s",
+                miner.name, raw[:500],
+            )
+            return
+        state.no_hashboard_count += 1
+        logger.warning(
+            "[%s] no hashboard data (MM Count = 0, check %s in a row, reboot at %s) - "
+            "miner is probably hung.",
+            miner.name, state.no_hashboard_count, CFG.no_hashboard_cycles,
+        )
+        if state.no_hashboard_count < CFG.no_hashboard_cycles:
+            return
+        hashrate = 0.0
+        reason = (
+            f"No hashboard data (MM Count = 0) for "
+            f"{state.no_hashboard_count} checks - miner is hung."
+        )
+    else:
+        state.no_hashboard_count = 0
+        reason = f"Hashrate {hashrate:.0f} GH/s below threshold {miner.threshold_ghs:.0f} GH/s."
+        logger.info(
+            "[%s] current hashrate: %.2f GH/s (threshold: %.2f GH/s)",
+            miner.name, hashrate, miner.threshold_ghs,
+        )
 
     if hashrate >= miner.threshold_ghs:
         return
@@ -382,8 +434,7 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
         return
 
     logger.warning(
-        "[%s] hashrate (%.2f GH/s) below threshold (%.2f GH/s) - triggering reboot.",
-        miner.name, hashrate, miner.threshold_ghs,
+        "[%s] %s Triggering reboot.", miner.name, reason,
     )
     try:
         reboot_miner(miner.host)
@@ -391,14 +442,16 @@ def check_miner(miner: Miner, state: MinerState, cycle_start: datetime) -> None:
         logger.info("[%s] reboot command sent successfully.", miner.name)
         send_telegram_message(
             f"⚠️ Miner watchdog: {miner.name} ({miner.host})\n"
-            f"Hashrate {hashrate:.0f} GH/s below threshold {miner.threshold_ghs:.0f} GH/s.\n"
+            f"{reason}\n"
             f"Reboot triggered at {cycle_start.strftime('%Y-%m-%d %H:%M:%S')}."
         )
     except CliError as exc:
         logger.error("[%s] reboot command failed: %s", miner.name, exc)
+        # wait for the cooldown before the next attempt (no message every cycle)
+        state.last_reboot_at = cycle_start
         send_telegram_message(
             f"🔴 Miner watchdog: {miner.name} ({miner.host})\n"
-            f"Hashrate below threshold, but the reboot command failed: {exc}"
+            f"{reason}\nThe reboot command failed: {exc}"
         )
 
 
@@ -406,8 +459,9 @@ def main() -> None:
     validate_config()
     logger.info(
         "Miner watchdog started | %s miner(s) configured | interval=%ss | "
-        "reboot cooldown=%smin",
+        "reboot cooldown=%smin | reboot without hashboard data after %s checks",
         len(CFG.miners), CFG.check_interval_sec, CFG.reboot_cooldown_min,
+        CFG.no_hashboard_cycles,
     )
     for m in CFG.miners:
         logger.info("  -> %s (%s), threshold=%.1f GH/s", m.name, m.host, m.threshold_ghs)
